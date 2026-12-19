@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BatteryGuard v0.2: additional ESS grid-connected discharge limiter.
+"""BatteryGuard: additional ESS grid-connected discharge limiter.
 The BMS remains the primary protection. No cell-voltage control in this version.
 """
 import argparse
@@ -13,8 +13,18 @@ import subprocess
 import time
 from dataclasses import dataclass
 
-VERSION = "v0.2"
+try:
+    from guard_status import publish_status
+except Exception:
+    # The optional GUI publisher must never prevent startup of the guard.
+    def publish_status(*args, **kwargs):
+        pass
+
 ROOT = Path(__file__).resolve().parent
+try:
+    VERSION = (ROOT / "version").read_text().strip()
+except OSError:
+    VERSION = "unknown"
 DATA = Path("/data/conf/BatteryGuard")
 SETTINGS = "com.victronenergy.settings"
 PREFIX = "/Settings/BatteryGuard"
@@ -388,6 +398,7 @@ def main():
                 cfg = db.config(defs)
                 socs = collect(db)
                 guard.step(cfg, socs, time.monotonic())
+                publish_status(guard, cfg, socs, VERSION)
                 now = time.monotonic()
                 # Telemetry only every 60 s; decisions made on every loop.
                 if now - last_report >= 60:
@@ -405,6 +416,8 @@ def main():
                     guard.fault("configuration or D-Bus error", cfg)
                 except Exception as hold_exc:
                     LOG.error("Could not confirm protection: %s", hold_exc)
+                    guard.status = "ERROR: protection could not be confirmed"
+                publish_status(guard, cfg, {}, VERSION)
             time.sleep(cfg.interval if cfg else 5)
 
 if __name__ == "__main__":

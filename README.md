@@ -1,4 +1,4 @@
-# BatteryGuard v0.2 (Testversion)
+# BatteryGuard v0.30 (Testversion)
 
 Zusätzliche Überwachung für Victron Venus OS mit zwei parallel geschalteten
 Batteriesystemen. Zielsystem: Raspberry Pi, Venus OS v3.67, SetupHelper v9.4.
@@ -6,11 +6,10 @@ Die ursprünglichen BMS, SerialBattery, Better Pylontech und Battery Aggregator
 bleiben unverändert.
 
 **Wichtig:** Das ist kein vollwertiger Batterieschutz. Im Netzbetrieb wurde
-das verwendete ESS-Entladelimit manuell getestet. Das Paket selbst wurde
-noch nicht auf dem Raspberry Pi installiert. Bei Netzausfall ist das
+das verwendete ESS-Entladelimit manuell getestet. V0.21 wurde auf dem Raspberry Pi mit aktiver Sperre und Dienstneustart getestet. V0.30 muss nach dem Update erneut geprüft werden. Bei Netzausfall ist das
 Wechselrichterlimit nicht wirksam. Es verhindert weder direkte Ausgleichsströme
 noch alle DC-Verbraucher. Hardware-/BMS-Schutz bleibt erforderlich.
-Die SOC- und Zellspannungswerte können falsch oder veraltet sein. V0.2
+Die SOC- und Zellspannungswerte können falsch oder veraltet sein. BatteryGuard
 prüft SOC-Bereich und /Connected, erkennt aber keine eingefrorenen plausiblen
 Messwerte. Zellspannungen werden nur protokolliert.
 Nicht auf automatische Aktivierung verlassen, bevor die Tests am realen
@@ -20,8 +19,7 @@ System mit vorhandenem Stromnetz durchgeführt wurden.
 
 1. Ein öffentliches GitHub-Repository **BatteryGuard** erstellen (Branch main).
 2. Den Inhalt dieses Ordners (nicht den übergeordneten Ordner) in den
-   Repository-Stamm hochladen. In `gitHubInfo` GITHUB_USERNAME durch
-   den persönlichen GitHub-Benutzernamen ersetzen. Keine Zugangsdaten eintragen.
+   Repository-Stamm hochladen. `gitHubInfo` ist für Micha854:main vorkonfiguriert. Keine Zugangsdaten eintragen.
    Die drei ausführbaren Shellskripte müssen ausführbar bleiben. Bei einem
    Git-Upload aus Windows gegebenenfalls im Git-Index:
    `git update-index --chmod=+x setup services/BatteryGuard/run services/BatteryGuard/log/run`.
@@ -57,7 +55,7 @@ realen Schutz wird DebugMode=1 nicht dazu benutzt, die Entladebegrenzung
 vorzeitig aufzuheben. Die noch ausstehende Schutzaktion wird beendet,
 wenn die Wiederfreigabebedingungen erfüllt sind.
 
-## Einstellungen (V0.2 per D-Bus; GUI folgt)
+## Einstellungen (per D-Bus oder optionalem BatteryGuardGui)
 
 Alle Einstellungen stehen dauerhaft unter /Settings/BatteryGuard und
 werden in jedem Durchlauf eingelesen. Die Werte sind Vorschläge, keine
@@ -155,6 +153,16 @@ periodische Telemetrie, rotierende Logs. 12 lokale Tests mit simuliertem
 D-Bus bestanden. Die eigentliche Paketinstallation und die Echtzeit-
 D-Bus-Schreibvorgänge sind noch auf dem Zielgerät zu testen.
 
-Die GUI-v1-Seite ist für v0.3 geplant. PageSettings.qml gehört bereits
-SetupHelper; ein eigener Menüpatch muss kompatibel und konfliktfrei
-eingebunden werden und darf fremde Änderungen nicht überschreiben.
+Die GUI-v1-Seite wird separat über das optionale Paket BatteryGuardGui installiert.
+
+## v0.30
+
+Die Schutzentscheidungen von v0.21 bleiben unverändert. Neu: optionale
+Statusdatei /run/BatteryGuard/status.json, ausschließlich im flüchtigen
+Dateisystem zur Verwendung durch BatteryGuardGui. Ein Fehler der
+Statusanzeige darf den Schutzdienst nicht beenden. Versionsanzeige aus
+der Paketdatei version, korrigierter SetupHelper-Parameter INSTALL_SERVICES.
+
+Die GUI ist in einem eigenen, optionalen Paket BatteryGuardGui
+untergebracht. Ein inkompatibler QML-Patch nach einem Firmwareupdate
+soll die Wiederinstallation des Kerns nicht blockieren.
