@@ -1,0 +1,3 @@
+#!/bin/sh
+mkdir -p /var/log/BatteryGuard || exit 1
+exec multilog t s1000000 n4 /var/log/BatteryGuard

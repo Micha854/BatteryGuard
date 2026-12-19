@@ -22,4 +22,4 @@ if [ "$scriptAction" = UNINSTALL ]; then
     fi
 fi
 
-endScript INSTALL_SERVICE
+endScript INSTALL_SERVICES
