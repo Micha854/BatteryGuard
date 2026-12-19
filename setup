@@ -1,0 +1,25 @@
+#!/bin/bash
+source "/data/SetupHelper/HelperResources/IncludeHelpers"
+
+if [ "$scriptAction" = NONE ]; then
+    echo "BatteryGuard"
+    standardActionPrompt
+fi
+
+if [ "$scriptAction" = INSTALL ]; then
+    logMessage "Installing BatteryGuard service (settings created by service)"
+    if ! python3 -c 'import dbus' >/dev/null 2>&1; then
+        logMessage "Python dbus unavailable"
+        installFailed=true
+    fi
+fi
+
+if [ "$scriptAction" = UNINSTALL ]; then
+    # Deliberately do not release an active limit through uninstall.
+    # State and settings are kept outside the package directory.
+    if [ -f /data/conf/BatteryGuard/state.json ]; then
+        logMessage "WARNING: BatteryGuard state retained. Verify ESS inverter limit manually after uninstall."
+    fi
+fi
+
+endScript INSTALL_SERVICE

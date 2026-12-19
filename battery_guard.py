@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""BatteryGuard v0.2: additional ESS grid-connected discharge limiter.
+The BMS remains the primary protection. No cell-voltage control in this version.
+"""
+import argparse
+import fcntl
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+from dataclasses import dataclass
+
+VERSION = "v0.2"
+ROOT = Path(__file__).resolve().parent
+DATA = Path("/data/conf/BatteryGuard")
+SETTINGS = "com.victronenergy.settings"
+PREFIX = "/Settings/BatteryGuard"
+LIMIT_PATH = "/Settings/CGwacs/MaxDischargePower"
+SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
+SERVICES = {
+    "Pylontech": "com.victronenergy.battery.socketcan_can8",
+    "Daly": "com.victronenergy.battery.ttyUSB0",
+}
+AGGREGATOR = "com.victronenergy.battery.aggregator"
+LOG = logging.getLogger("BatteryGuard")
+
+def number(value):
+    n = float(value)
+    if not math.isfinite(n):
+        raise ValueError("Non-finite D-Bus value")
+    return n
+
+def valid_limit(value):
+    n = number(value)
+    if n != -1 and not 0 <= n <= 300000:
+        raise ValueError(f"Invalid ESS limit: {n}")
+    return n
+
+def read_definitions():
+    return [json.loads(line) for line in
+            (ROOT / "DbusSettingsList").read_text().splitlines() if line.strip()]
+
+@dataclass(frozen=True)
+class BatteryPolicy:
+    enabled: bool
+    minimum: int
+    resume: int
+
+@dataclass(frozen=True)
+class Config:
+    enabled: bool
+    debug: bool
+    policies: dict
+    interval: int
+    delay: int
+    comm_protect: bool
+    warning: int
+
+    @classmethod
+    def from_values(cls, vals):
+        def read(name):
+            return vals[PREFIX + "/" + name]
+        policies = {}
+        for name in SERVICES:
+            policies[name] = BatteryPolicy(bool(read(name + "/Enabled")),
+                                            read(name + "/MinSoc"),
+                                            read(name + "/ResumeSoc"))
+        return cls(bool(read("Enabled")), bool(read("DebugMode")), policies,
+                   read("CheckInterval"), read("ResumeDelay"),
+                   bool(read("ProtectOnCommunicationError")),
+                   read("SocDifferenceWarning"))
+
+    def validate(self):
+        for name, p in self.policies.items():
+            if p.resume <= p.minimum:
+                raise ValueError(f"{name}: ResumeSoc must be greater than MinSoc")
+        if not any(p.enabled for p in self.policies.values()):
+            raise ValueError("No batteries selected")
+
+class Dbus:
+    def __init__(self):
+        import dbus
+        self.dbus = dbus
+        self.bus = dbus.SystemBus()
+
+    def obj(self, service, path):
+        return self.bus.get_object(service, path, introspect=False)
+
+    def get(self, service, path):
+        return self.obj(service, path).GetValue(
+            dbus_interface="com.victronenergy.BusItem", timeout=2)
+
+    def num(self, service, path):
+        return number(self.get(service, path))
+
+    def limit(self):
+        return valid_limit(self.get(SETTINGS, LIMIT_PATH))
+
+    def set_limit(self, value):
+        value = valid_limit(value)
+        result = self.obj(SETTINGS, LIMIT_PATH).SetValue(
+            self.dbus.Double(value, variant_level=1),
+            dbus_interface="com.victronenergy.BusItem", timeout=3)
+        if int(result) != 0:
+            raise RuntimeError(f"SetValue failed: {result}")
+        actual = self.limit()
+        if abs(actual - value) > 0.001:
+            raise RuntimeError(f"ESS readback mismatch: wanted {value}, got {actual}")
+        LOG.info("ESS limit confirmed: %g W", actual)
+
+    def ensure_settings(self, definitions):
+        # Create only missing entries; never overwrite chosen values.
+        # AddSettings also becomes available only after localsettings is ready.
+        self.limit()
+        missing = []
+        for d in definitions:
+            try:
+                self.get(SETTINGS, d["path"])
+            except self.dbus.DBusException as exc:
+                if exc.get_dbus_name() not in (
+                    "org.freedesktop.DBus.Error.UnknownObject",
+                    "org.freedesktop.DBus.Error.UnknownMethod"):
+                    raise
+                missing.append(d)
+        if missing:
+            subprocess.run(
+                ["dbus", "-y", SETTINGS, "/", "AddSettings",
+                 "%" + json.dumps(missing, separators=(",", ":"))],
+                check=True, timeout=15, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True)
+            LOG.info("Created %d BatteryGuard settings", len(missing))
+        # Verify even when the CLI reports success.
+        self.config(definitions)
+
+    def config(self, definitions):
+        vals = {}
+        # Read all numeric settings and reject invalid type/range.
+        for d in definitions:
+            n = self.num(SETTINGS, d["path"])
+            if n != int(n) or not d["min"] <= n <= d["max"]:
+                raise ValueError(f"Invalid setting {d['path']}: {n}")
+            vals[d["path"]] = int(n)
+        return Config.from_values(vals)
+
+    def soc(self, name):
+        service = SERVICES[name]
+        if self.num(service, "/Connected") != 1:
+            raise RuntimeError(f"{name} disconnected")
+        soc = self.num(service, "/Soc")
+        if not 0 <= soc <= 100:
+            raise ValueError(f"{name} invalid SOC: {soc}")
+        return soc
+
+    def optional(self, service, path):
+        try:
+            return self.num(service, path)
+        except Exception:
+            return None
+
+class State:
+    """A state file exists only while a real intervention is outstanding."""
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def load(self):
+        if not self.path.exists():
+            return None
+        obj = json.loads(self.path.read_text())
+        if obj.get("schema") != 1 or obj.get("guard_active") is not True:
+            raise ValueError("Unknown or damaged BatteryGuard state")
+        obj["previous_discharge_limit"] = valid_limit(obj["previous_discharge_limit"])
+        if not isinstance(obj.get("reason"), str):
+            raise ValueError("Missing state reason")
+        return obj
+
+    def _sync_directory(self):
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def save(self, data):
+        # Atomic replacement on same filesystem; save before SetValue(0).
+        temp = self.path.with_suffix(".tmp")
+        with open(temp, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, self.path)
+        self._sync_directory()
+
+    def clear(self):
+        self.path.unlink(missing_ok=True)
+        self._sync_directory()
+
+class Guard:
+    def __init__(self, db, state):
+        self.db, self.state = db, state
+        self.active = state.load()
+        self.simulated = False
+        self.safe_since = None
+        self.signature = None
+        self.status = "START"
+        self.last_report = float("-inf")
+        if self.active:
+            LOG.warning("Recovered active protection: %s", self.active)
+
+    def start_hold(self, reason):
+        if self.active is None:
+            old = self.db.limit()
+            record = {"schema": 1, "guard_active": True,
+                      "previous_discharge_limit": old, "reason": reason}
+            self.state.save(record)
+            self.active = record
+            LOG.warning("PROTECTION: %s; saved ESS limit %g W", reason, old)
+        self.enforce_hold()
+
+    def enforce_hold(self):
+        current = self.db.limit()
+        if current != 0:
+            LOG.warning("Applying 0 W (current %g W)", current)
+            self.db.set_limit(0.0)
+
+    def release(self):
+        old = self.active["previous_discharge_limit"]
+        current = self.db.limit()
+        if current == 0:
+            if old != 0:
+                self.db.set_limit(old)
+        else:
+            # Do not overwrite a concurrent external change at release.
+            LOG.warning("ESS limit changed externally (%g W); leaving it in place", current)
+        self.state.clear()
+        self.active = None
+        self.safe_since = None
+        LOG.info("PROTECTION RELEASED; current ESS limit %g W", self.db.limit())
+
+    def fault(self, reason, cfg=None):
+        self.safe_since = None
+        self.simulated = False
+        self.status = "ERROR: " + reason
+        if self.active:
+            self.enforce_hold()
+            self.status += " | HOLD ACTIVE"
+        elif cfg is not None and cfg.enabled and not cfg.debug and cfg.comm_protect:
+            self.start_hold(reason)
+            self.status += " | HOLD ACTIVE"
+
+    def step(self, cfg, socs, now):
+        # Do not release an outstanding hold by toggling Enabled/Debug or
+        # deselecting a battery. While active, evaluate BOTH battery limits.
+        # A change in the settings restarts the release timer.
+        sig = (cfg.enabled, cfg.debug, cfg.delay,
+               tuple(cfg.policies.items()), cfg.comm_protect)
+        if sig != self.signature:
+            self.safe_since = None
+            self.simulated = False
+            self.signature = sig
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            self.fault(str(exc), None)
+            return
+        names = [name for name, p in cfg.policies.items() if p.enabled or self.active]
+        missing = [name for name in names if socs.get(name) is None]
+        low = [name for name in names if socs.get(name) is not None
+               and socs[name] <= cfg.policies[name].minimum]
+        reasons = [f"{name} SOC {socs[name]:g}% <= {cfg.policies[name].minimum}%"
+                   for name in low]
+        if missing and cfg.comm_protect:
+            reasons.append("Missing SOC: " + ", ".join(missing))
+        reason = "; ".join(reasons)
+        recovered = not missing and all(socs[n] >= cfg.policies[n].resume for n in names)
+        if self.active:
+            # Hold even when toggled off/debug; only release after safe SOCs.
+            if not recovered:
+                self.safe_since = None
+                self.enforce_hold()
+                self.status = "PROTECTION ACTIVE: " + (reason or "waiting for resume SOC")
+            else:
+                if self.safe_since is None:
+                    self.safe_since = now
+                if now - self.safe_since >= cfg.delay:
+                    self.enforce_hold()
+                    self.release()
+                    self.status = "RELEASED"
+                else:
+                    self.enforce_hold()
+                    self.status = f"PROTECTION ACTIVE: recovery {int(now-self.safe_since)}/{cfg.delay}s"
+            return
+        if not cfg.enabled:
+            self.simulated = False
+            self.safe_since = None
+            self.status = "DISABLED"
+        elif reason:
+            self.safe_since = None
+            if cfg.debug:
+                self.simulated = True
+                self.status = "SIMULATION: would limit ESS to 0 W: " + reason
+            else:
+                self.start_hold(reason)
+                self.status = "PROTECTION ACTIVE: " + reason
+        elif cfg.debug and self.simulated:
+            if not recovered:
+                self.safe_since = None
+                self.status = "SIMULATION: holding, waiting for resume SOC"
+            else:
+                if self.safe_since is None:
+                    self.safe_since = now
+                if now - self.safe_since >= cfg.delay:
+                    self.simulated = False
+                    self.safe_since = None
+                    self.status = "SIMULATION: would release"
+                else:
+                    self.status = f"SIMULATION: recovery {int(now-self.safe_since)}/{cfg.delay}s"
+        elif missing:
+            self.status = "WARNING: missing SOC (communication protection off)"
+        else:
+            self.status = "DEBUG: NORMAL" if cfg.debug else "NORMAL"
+
+def collect(db):
+    result = {}
+    for name in SERVICES:
+        try:
+            result[name] = db.soc(name)
+        except Exception as exc:
+            LOG.debug("%s SOC unavailable: %s", name, exc)
+            result[name] = None
+    return result
+
+def status_report(db, cfg, socs, status):
+    vals = [f"{n}={v:g}%" if v is not None else f"{n}=N/A" for n, v in socs.items()]
+    LOG.info("%s | %s", status, " | ".join(vals))
+    a, b = socs.values()
+    if a is not None and b is not None and abs(a-b) >= cfg.warning:
+        LOG.warning("SOC difference: %.1f percentage points", abs(a-b))
+    for name, service in SERVICES.items():
+        fields = {}
+        for label, path in (("V","/Dc/0/Voltage"),("A","/Dc/0/Current"),
+                            ("MinCell","/System/MinCellVoltage"),
+                            ("MaxCell","/System/MaxCellVoltage")):
+            value = db.optional(service, path)
+            fields[label] = "N/A" if value is None else f"{value:.3f}"
+        LOG.info("%s telemetry: %s", name, fields)
+    LOG.info("Aggregator SOC=%s | ESS min SOC=%s | ESS limit W=%s",
+             db.optional(AGGREGATOR, "/Soc"), db.optional(SETTINGS, SOC_PATH),
+             db.optional(SETTINGS, LIMIT_PATH))
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--status", action="store_true", help="read-only status snapshot")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    db = Dbus()
+    defs = read_definitions()
+    if args.status:
+        cfg = db.config(defs)
+        status_report(db, cfg, collect(db), "READ ONLY")
+        LOG.info("Persistent state: %s", State(DATA / "state.json").load())
+        return
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(DATA / "guard.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another BatteryGuard instance is running")
+        LOG.info("BatteryGuard %s starting", VERSION)
+        # A damaged state must not be interpreted as a fresh installation.
+        # Exit and retain the existing ESS setting; operator must inspect.
+        guard = Guard(db, State(DATA / "state.json"))
+        initialized = False
+        cfg = None
+        last_status = None
+        last_report = float("-inf")
+        while True:
+            try:
+                if guard.active:
+                    guard.enforce_hold()  # reassert prior lock before config recovery
+                if not initialized:
+                    db.ensure_settings(defs)
+                    initialized = True
+                cfg = db.config(defs)
+                socs = collect(db)
+                guard.step(cfg, socs, time.monotonic())
+                now = time.monotonic()
+                # Telemetry only every 60 s; decisions made on every loop.
+                if now - last_report >= 60:
+                    status_report(db, cfg, socs, guard.status)
+                    last_report = now
+                elif guard.status != last_status:
+                    # Avoid excessive recovery progress logging.
+                    if not (last_status and "recovery " in last_status and "recovery " in guard.status):
+                        LOG.info("%s | %s", guard.status, socs)
+                last_status = guard.status
+            except Exception as exc:
+                LOG.error("Loop failure: %s", exc)
+                initialized = False
+                try:
+                    guard.fault("configuration or D-Bus error", cfg)
+                except Exception as hold_exc:
+                    LOG.error("Could not confirm protection: %s", hold_exc)
+            time.sleep(cfg.interval if cfg else 5)
+
+if __name__ == "__main__":
+    main()
