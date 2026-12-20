@@ -41,7 +41,7 @@ class Journal:
             active=guard.active is not None
             raw=guard.status
             failed=raw.startswith("ERROR")
-            mode=("error" if failed else "warning" if raw.startswith("WARNING")
+            mode=("manual" if raw=="MANUAL RELEASED" else "error" if failed else "warning" if raw.startswith("WARNING")
                   else "hold" if active else "simulation" if guard.simulated or raw.startswith("SIMULATION") and "would release" not in raw
                   else "disabled" if raw=="DISABLED" else "normal")
             reason=str(guard.active.get("reason",""))[:500] if active else ""
@@ -59,10 +59,12 @@ class Journal:
             if active and not old["active"]:
                 next_data["last_protection"]=timestamp()
                 add("WARN","Schutz angefordert",reason + (" (Bestätigung fehlt, Fehlermeldung beachten)" if failed else ""))
-            elif old["active"] is True and not active:
+            elif old["active"] is True and not active and mode!="manual":
                 add("INFO","Schutz beendet","Schutzstatus ist nicht mehr aktiv. Aktuelles ESS-Limit anhand des Status prüfen.")
             if mode != old["mode"]:
-                if mode=="error":
+                if mode=="manual":
+                    add("WARN","Manuelle Freigabe",getattr(guard,"manual_result","Schutz wurde manuell aufgehoben"))
+                elif mode=="error":
                     add("ERROR","Fehler",raw)
                 elif mode=="warning":
                     add("WARN","Warnung",raw)

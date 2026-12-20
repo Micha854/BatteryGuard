@@ -1,11 +1,34 @@
-# BatteryGuard v0.41 (Venus OS)
+# BatteryGuard v0.42 (Venus OS)
 
 Zusätzlicher softwarebasierter ESS-SOC-Schutz, unabhängig von BatteryGuardGui.
 Ersetzt kein BMS und keinen Hardware-Schutz. 0 W begrenzt die ESS-Entladung
 bei Netzbetrieb, nicht direkte Ausgleichsströme zwischen parallelen Akkus,
 alle DC-Verbraucher oder Ersatzstrom im Inselbetrieb.
 
-## Neu in v0.41
+## Neu in v0.42
+
+- Ausschalten oder Debug-Modus allein beendet eine aktive Sperre weiterhin NICHT.
+- Separater Menüpunkt „Schutzsperre manuell aufheben“ (GUI v0.22).
+  Zuerst BatteryGuard im Hauptmenü ausschalten. Dann die Warnung lesen und
+  „Freigabe verbindlich bestätigen“ wählen. Diese Aktion ist ausdrücklich
+  eine reale ESS-Freigabe, auch im Debug-Modus. Nur bei sicherem Ladezustand
+  ausführen; die individuelle SOC-Sperre steht danach nicht mehr zur Verfügung.
+- Der Core verarbeitet die einmalige Anforderung nur, wenn Enabled tatsächlich
+  0 ist und ein eigener, gültiger gespeicherter Schutzstatus existiert.
+  Der vorherige Wert von /Settings/CGwacs/MaxDischargePower wird wiederhergestellt
+  und rückgelesen. Erst danach wird der persistente Sperrstatus entfernt.
+  Ein vorheriges Limit von 0 W bleibt 0 W; BMS-, DVCC- und ESS-Min-SOC-
+  Einstellungen werden nicht geändert. BatteryGuard bleibt ausgeschaltet.
+- Überholte Anforderungen werden beim Start und nach Fehlern beim
+  Einstellungszugriff verworfen. Bei fehlgeschlagener Bestätigung bleibt die
+  Sperre soweit technisch möglich bestehen; der Dienst versucht 0 W
+  erneut zu bestätigen. Keine automatische Wiederholung der Freigabe.
+- Das Ereignisprotokoll unterscheidet manuelle von automatischer Freigabe.
+- GUI v0.22 formatiert alle Logzeiten und den letzten Schutzzeitpunkt anhand
+  von /Settings/System/TimeZone (z. B. Europe/Berlin), inklusive DST. UTC
+  wird intern gespeichert. Die Linux-Systemzeitzone bleibt unverändert.
+
+## Weiterhin enthalten (v0.41)
 
 - Alle eindeutig registrierbaren D-Bus-Batteriequellen werden angezeigt.
 - Pro Batterie weiterhin eigene Grenzwerte und Schalter „Batterie überwachen“.
@@ -33,7 +56,7 @@ alle DC-Verbraucher oder Ersatzstrom im Inselbetrieb.
 - Das technische runit-Log bleibt /var/log/BatteryGuard/current.
   GUI v0.21 zeigt die letzten 100 Zeilen der aktuellen Datei (keine Archive).
 
-## Update von v0.40
+## Update von v0.41
 
 Nicht bei niedrigem SOC, Netzausfall oder aktiver Schutzsperre aktualisieren.
 Erst wenn alle überwachten Batterien ausreichend geladen sind, Netz vorhanden,
@@ -66,6 +89,7 @@ anschließend den kontrollierten echten ESS-Schutztest bei Netzbetrieb wiederhol
 Ersatzstrom-Verhalten am echten System nur im vorgesehenen, sicheren
 Testverfahren prüfen, nicht an spannungsführender Installation arbeiten.
 
-36 lokale Python-Tests erfolgreich, einschließlich v0.40-Migration, virtueller
-Quellen, bestehender Schutzlogik, VE.Bus-Simulation und Ereignisjournal.
-Realer D-Bus-/QML-Test sowie Firmwareupdate für v0.41 stehen aus.
+46 lokale Python-Tests erfolgreich, einschließlich manueller Freigabe,
+Startschutz gegen alte Anfragen, v0.40-Migration, virtueller Quellen,
+VE.Bus-Simulation und Ereignisjournal. Reale D-Bus-/QML-Tests sowie
+Firmwareupdate für v0.42 stehen aus.

@@ -10,3 +10,4 @@
 {"path":"/Settings/BatteryGuard/ResumeDelay","default":60,"min":0,"max":600}
 {"path":"/Settings/BatteryGuard/ProtectOnCommunicationError","default":1,"min":0,"max":1}
 {"path":"/Settings/BatteryGuard/SocDifferenceWarning","default":15,"min":0,"max":100}
+{"path":"/Settings/BatteryGuard/ManualReleaseRequest","default":0,"min":0,"max":1}

@@ -28,6 +28,9 @@ def publish_status(guard, cfg, socs, version, path=STATUS_PATH, rows=None, grid=
             "grid": grid,
             "last_protection": last_protection,
             "reason": guard.active.get("reason","") if guard.active else "",
+            "manual_ready": bool(getattr(guard,"manual_ready",False)),
+            "manual_result": getattr(guard,"manual_result",""),
+            "previous_limit": guard.active.get("previous_discharge_limit") if guard.active else None,
         }
         temp = None
         try:

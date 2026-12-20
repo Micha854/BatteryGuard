@@ -64,6 +64,21 @@ class TestJournal(unittest.TestCase):
         self.j.update(self.g,"grid")
         self.assertEqual(self.j.data["last_protection"],stamp)
         self.assertIn("Schutz beendet",[r["title"] for r in self.j.data["events"]])
+    def test_manual_release_has_distinct_event(self):
+        self.g.active={"reason":"low SOC"}
+        self.g.status="PROTECTION ACTIVE"
+        self.j.update(self.g,"grid")
+        self.g.active=None
+        self.g.status="MANUAL RELEASED"
+        self.g.manual_result="restored -1 W"
+        self.j.update(self.g,"grid")
+        self.assertEqual(self.j.data["events"][-1]["title"],"Manuelle Freigabe")
+        self.assertIn("-1 W",self.j.data["events"][-1]["message"])
+        self.assertEqual(self.j.data["events"][-1]["level"],"WARN")
+        count=len(self.j.data["events"])
+        self.j.update(self.g,"grid")
+        self.assertEqual(len(self.j.data["events"]),count)
+
     def test_bounded(self):
         for i in range(MAX_EVENTS+5):
             self.j.update(self.g,"grid" if i%2 else "island")

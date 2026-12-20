@@ -33,6 +33,8 @@ SETTINGS = "com.victronenergy.settings"
 PREFIX = "/Settings/BatteryGuard"
 LIMIT_PATH = "/Settings/CGwacs/MaxDischargePower"
 SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
+RELEASE_REQUEST = PREFIX + "/ManualReleaseRequest"
+ENABLED_PATH = PREFIX + "/Enabled"
 LOG = logging.getLogger("BatteryGuard")
 
 def number(value):
@@ -133,6 +135,13 @@ class Dbus:
         if abs(actual - value) > 0.001:
             raise RuntimeError(f"ESS readback mismatch: wanted {value}, got {actual}")
         LOG.info("ESS limit confirmed: %g W", actual)
+
+    def clear_release_request(self):
+        result = self.obj(SETTINGS, RELEASE_REQUEST).SetValue(
+            self.dbus.Int32(0, variant_level=1),
+            dbus_interface="com.victronenergy.BusItem", timeout=3)
+        if int(result) != 0 or self.num(SETTINGS, RELEASE_REQUEST) != 0:
+            raise RuntimeError("Manual release request could not be acknowledged")
 
     def names(self):
         return list(self.bus.list_names())
@@ -247,6 +256,8 @@ class Guard:
         self.safe_since = None
         self.signature = None
         self.status = "START"
+        self.manual_result = ""
+        self.manual_ready = False
         self.last_report = float("-inf")
         if self.active:
             LOG.warning("Recovered active protection: %s", self.active)
@@ -282,6 +293,66 @@ class Guard:
         self.safe_since = None
         LOG.info("PROTECTION RELEASED; current ESS limit %g W", self.db.limit())
 
+    def discard_stale_release_request(self):
+        if self.db.num(SETTINGS,RELEASE_REQUEST) != 0:
+            self.db.clear_release_request()
+            LOG.warning("Discarded stale manual release request")
+            self.manual_result = "Alte Freigabeanforderung verworfen"
+
+    def manual_release(self, request):
+        """One-shot operator command. Never changes the BMS or its limits."""
+        if request != 1:
+            return False
+        # Consume BEFORE any change to the ESS limit. Do not retry a command
+        # after an error, restart, or a later protection activation.
+        self.manual_ready = False
+        self.manual_result = "Freigabe nicht bestätigt. Schutzstatus prüfen."
+        self.db.clear_release_request()
+        if self.db.num(SETTINGS, ENABLED_PATH) != 0:
+            self.manual_result = "Abgelehnt: BatteryGuard zuerst deaktivieren"
+            LOG.warning("MANUAL RELEASE REJECTED: guard is enabled")
+            return False
+        if self.active is None:
+            self.manual_result = "Keine aktive BatteryGuard-Sperre"
+            LOG.warning("MANUAL RELEASE REJECTED: no owned hold")
+            return False
+        old = self.active["previous_discharge_limit"]
+        record = dict(self.active)
+        try:
+            # Unexpected concurrent ESS changes must not be blindly
+            # overwritten by this action. The existing hold stays owned.
+            if self.db.limit() != 0:
+                raise RuntimeError("ESS limit changed before manual release")
+            if self.db.num(SETTINGS, ENABLED_PATH) != 0:
+                raise RuntimeError("BatteryGuard re-enabled during confirmation")
+            if old != 0:
+                self.db.set_limit(old)
+            if abs(self.db.limit() - old) > 0.001:
+                raise RuntimeError("Manual release readback mismatch")
+            self.state.clear()
+        except Exception:
+            self.manual_result = "Fehler: Freigabe nicht bestätigt. Schutzstatus prüfen."
+            LOG.exception("MANUAL RELEASE FAILED")
+            # In case clear() unlinked the file before a failed fsync,
+            # recover the record before the normal fault path reasserts 0.
+            try:
+                if not self.state.path.exists():
+                    self.state.save(record)
+            except Exception:
+                LOG.exception("Could not recover persistent hold record")
+            try:
+                self.enforce_hold()
+            except Exception:
+                LOG.exception("Could not confirm 0 W after failed manual release")
+            raise
+        self.active = None
+        self.safe_since = None
+        self.simulated = False
+        self.manual_result = "Manuell beendet; vorheriges ESS-Limit: %g W" % old
+        self.status = "MANUAL RELEASED"
+        LOG.warning("MANUAL RELEASED: restored %g W; guard disabled",old)
+        return True
+
     def fault(self, reason, cfg=None):
         self.safe_since = None
         self.simulated = False
@@ -295,7 +366,8 @@ class Guard:
 
     def step(self, cfg, socs, now):
         # Do not release an outstanding hold by toggling Enabled/Debug or
-        # deselecting a battery. While active, retain all required identities.
+        # deselecting a battery. Only a separate, consumed manual command may
+        # end the hold early. While active, retain all required identities.
         # A change in the settings restarts the release timer.
         sig = (cfg.enabled, cfg.debug, cfg.delay,
                tuple(cfg.policies.items()), cfg.comm_protect)
@@ -446,11 +518,17 @@ def main():
         while True:
             rows=[]
             socs={}
+            manual_done=False
+            globals_ok=False
+            guard.manual_ready=False
             try:
                 if guard.active:
                     guard.enforce_hold()
                 if not initialized:
                     db.ensure_settings(globals_)
+                    # A queued command from a stopped/failed core must NEVER
+                    # become an automatic release on the next startup.
+                    guard.discard_stale_release_request()
                     initialized=True
                 globalvals=db.read_values(globals_)
                 # Validate known global state even on a failed cold-start
@@ -462,6 +540,14 @@ def main():
                 else:
                     cfg=replace(new_global,policies=cfg.policies,labels=cfg.labels,
                                 legacy_ids=cfg.legacy_ids)
+                if globalvals[RELEASE_REQUEST] == 1:
+                    manual_done=guard.manual_release(1)
+                    if manual_done:
+                        # Record the operator action before potentially
+                        # failing battery discovery; preserve it in the journal.
+                        journal.update(guard,observe(db))
+                globals_ok=True
+                guard.manual_ready=guard.active is not None and not cfg.enabled
                 if registry is None:
                     registry=Registry(DATA/"batteries.json")
                 candidates=discover(db)
@@ -471,7 +557,9 @@ def main():
                 allvals.update(db.read_values(registry.definitions()))
                 cfg=Config.from_values(allvals,registry.records)
                 socs=collect(db,registry)
-                guard.step(cfg,socs,time.monotonic())
+                if not manual_done:
+                    guard.step(cfg,socs,time.monotonic())
+                guard.manual_ready=guard.active is not None and not cfg.enabled
                 rows=registry.rows(cfg,socs)
                 now=time.monotonic()
                 if now-last_report>=60:
@@ -482,7 +570,12 @@ def main():
                 last_status=guard.status
             except Exception as exc:
                 LOG.error("Loop failure: %s",exc)
-                initialized=False
+                # A discovery failure does not invalidate a successfully
+                # checked localsettings command interface. A settings or
+                # command failure does: discard pending commands on retry.
+                if not globals_ok:
+                    initialized=False
+                    guard.manual_ready=False
                 try:
                     guard.fault("configuration or D-Bus error",cfg)
                 except Exception as hold_exc:
