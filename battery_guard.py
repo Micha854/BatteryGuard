@@ -13,6 +13,8 @@ import subprocess
 import time
 from dataclasses import dataclass, field, replace
 from battery_registry import Registry, discover, global_definitions
+from grid_status import observe
+from guard_events import Journal
 
 try:
     from guard_status import publish_status
@@ -54,6 +56,8 @@ class BatteryPolicy:
     enabled: bool
     minimum: int
     resume: int
+    virtual: bool = False
+    authorized: bool = True
 
 @dataclass(frozen=True)
 class Config:
@@ -77,7 +81,9 @@ class Config:
             path = "Batteries/" + key
             policies[key] = BatteryPolicy(bool(read(path + "/Enabled")),
                                          read(path + "/MinSoc"),
-                                         read(path + "/ResumeSoc"))
+                                         read(path + "/ResumeSoc"),
+                                         bool(records[key].get("virtual",False)),
+                                         bool(read(path + "/AllowVirtual")) if records[key].get("virtual",False) else True)
         return cls(bool(read("Enabled")), bool(read("DebugMode")), policies,
                    read("CheckInterval"), read("ResumeDelay"),
                    bool(read("ProtectOnCommunicationError")),
@@ -89,8 +95,13 @@ class Config:
         for name, p in self.policies.items():
             if p.resume <= p.minimum:
                 raise ValueError(f"{name}: ResumeSoc must be greater than MinSoc")
-        if not any(p.enabled for p in self.policies.values()):
+        enabled = [p for p in self.policies.values() if p.enabled]
+        if not enabled:
             raise ValueError("No batteries selected")
+        if any(p.virtual and not p.authorized for p in enabled):
+            raise ValueError("Virtual battery selected without explicit authorization")
+        if not any(not p.virtual for p in enabled):
+            raise ValueError("At least one physical battery must be monitored")
 
 class Dbus:
     def __init__(self):
@@ -101,9 +112,9 @@ class Dbus:
     def obj(self, service, path):
         return self.bus.get_object(service, path, introspect=False)
 
-    def get(self, service, path):
+    def get(self, service, path, timeout=2):
         return self.obj(service, path).GetValue(
-            dbus_interface="com.victronenergy.BusItem", timeout=2)
+            dbus_interface="com.victronenergy.BusItem", timeout=timeout)
 
     def num(self, service, path):
         return number(self.get(service, path))
@@ -312,6 +323,9 @@ class Guard:
             if not required or not required.issubset(cfg.policies):
                 self.fault("required battery configuration missing",None)
                 return
+            if any(cfg.policies[k].virtual and not cfg.policies[k].authorized for k in required):
+                self.fault("Required virtual battery authorization removed",cfg)
+                return
             names = sorted(required)
         missing = [name for name in names if socs.get(name) is None]
         low = [name for name in names if socs.get(name) is not None
@@ -423,12 +437,15 @@ def main():
             raise SystemExit("Another BatteryGuard instance is running")
         LOG.info("BatteryGuard %s starting",VERSION)
         guard=Guard(db,State(DATA/"state.json"))
+        journal=Journal(DATA/"events.json")
         registry=None
         initialized=False
         cfg=None
         last_status=None
         last_report=float("-inf")
         while True:
+            rows=[]
+            socs={}
             try:
                 if guard.active:
                     guard.enforce_hold()
@@ -455,10 +472,7 @@ def main():
                 cfg=Config.from_values(allvals,registry.records)
                 socs=collect(db,registry)
                 guard.step(cfg,socs,time.monotonic())
-                try:
-                    publish_status(guard,cfg,socs,VERSION,rows=registry.rows(cfg,socs))
-                except Exception:
-                    LOG.exception("Optional GUI snapshot failed")
+                rows=registry.rows(cfg,socs)
                 now=time.monotonic()
                 if now-last_report>=60:
                     status_report(db,cfg,socs,guard.status,registry)
@@ -474,7 +488,16 @@ def main():
                 except Exception as hold_exc:
                     LOG.error("Could not confirm protection: %s",hold_exc)
                     guard.status="ERROR: protection could not be confirmed"
-                publish_status(guard,cfg,{},VERSION,rows=[])
+                rows=[]
+                socs={}
+            # Observer is non-critical, and never modifies a discharge limit.
+            try:
+                grid=observe(db)
+                journal.update(guard,grid)
+                publish_status(guard,cfg,socs,VERSION,rows=rows,grid=grid,
+                               last_protection=journal.data["last_protection"])
+            except Exception:
+                LOG.exception("Optional status/journal failed")
             time.sleep(cfg.interval if cfg else 5)
 
 if __name__=="__main__":

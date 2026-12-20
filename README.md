@@ -1,99 +1,71 @@
-# BatteryGuard v0.40 – Testversion mit dynamischer Batterieerkennung
+# BatteryGuard v0.41 (Venus OS)
 
-Zusätzlicher ESS-SOC-Schutz für Venus OS. Unabhängig von BatteryGuardGui.
-Kann keine Hardware-/BMS-Schutzfunktionen ersetzen. Die Begrenzung auf
-0 W wirkt im getesteten ESS-Netzbetrieb, nicht beim Netzausfall und nicht
-gegen direkte Ausgleichsströme oder alle DC-Lasten. Keine neue
-Zellspannungsregelung oder Erkennung eingefrorener plausibler BMS-Werte
-in dieser Version.
+Zusätzlicher softwarebasierter ESS-SOC-Schutz, unabhängig von BatteryGuardGui.
+Ersetzt kein BMS und keinen Hardware-Schutz. 0 W begrenzt die ESS-Entladung
+bei Netzbetrieb, nicht direkte Ausgleichsströme zwischen parallelen Akkus,
+alle DC-Verbraucher oder Ersatzstrom im Inselbetrieb.
 
-## Neu
+## Neu in v0.41
 
-- D-Bus-Services unter com.victronenergy.battery.* werden automatisch entdeckt.
-- Keine fest codierten Servicenamen/USB-Ports in der Schutzlogik.
-- Name direkt aus CustomName, ProductName oder D-Bus-Service.
-- Persistente Gerätekennung aus ProductId, DeviceInstance, Treiber und
-  Serial/UniqueIdentifier (falls vorhanden). Ein USB-Portwechsel funktioniert,
-  wenn diese Eigenschaften unverändert bleiben. Eine reine Seriennummer
-  ist nicht zwingend eindeutig. Doppelte IDs werden nicht automatisch gebunden.
-  Anderer DeviceInstance/Serial/Treiber bedeutet eine neue, nicht überwachte
-  Identität; die alte überwachte Identität bleibt gespeichert.
-- Produkt-ID 0, D-Bus-Wrapper, virtuelle oder nicht zuverlässig identifizierbare
-  Dienste sind sichtbar, aber nicht auswählbar. Kein automatisches Doppelzählen.
-- Neue Geräte werden standardmäßig NICHT überwacht. Erst explizit auswählen.
-- Berechnete SOC-Abweichung ist Max-Min der gültigen überwachten SOCs.
-- Bis zu 64 registrierte physisch identifizierte Batterien, kein festes Zweierlimit.
-  Offline registrierte Geräte behalten Name und Einstellungen. Keine
-  automatische Löschung. Ein hardwarebedingter Identitätswechsel benötigt
-  bewusst geprüfte Neuzuordnung; eine laufende Schutzsperre wird dadurch
-  nicht automatisch freigegeben.
-- Bei aktivem Schutz sind die beim Auslösen ausgewählten Identitäten
-  gespeichert; neu hinzugewählte werden hinzugenommen. Abwahl darf eine
-  nötige Wiederfreigabebedingung nicht umgehen.
+- Alle eindeutig registrierbaren D-Bus-Batteriequellen werden angezeigt.
+- Pro Batterie weiterhin eigene Grenzwerte und Schalter „Batterie überwachen“.
+- Virtuelle Quellen (z. B. Aggregator/Wrapper, ProductId 0) erhalten standardmäßig
+  keine Freigabe und sind nicht überwacht. Erst „Virtuelle Quelle erlauben“,
+  dann separat „Batterie überwachen“ ermöglicht eine manuelle Überwachung.
+  Mindestens eine vom Filter als physisch erkannte Batterie muss ausgewählt
+  bleiben. Dies ist eine Metadaten-Heuristik, kein Hardware-Nachweis.
+  Bei einer mehrdeutigen Kennung wird kein Service gebunden.
+  Für die Anlage mit Pylontech + Daly: beide virtuellen Quellen ausgeschaltet lassen.
+- Physische Gerätekennungen aus v0.40 und deren Einstellungen bleiben erhalten.
+  Bei anderer Seriennummer/Treiberkennung/DeviceInstance wird die Identität nicht
+  ungeprüft übernommen. USB-Wechsel allein ändert die Identität nicht.
+- Netzstatus wird rein lesend aus dem aktiven VE.Bus-Dienst ermittelt (kein USB-Port
+  fest codiert). „AC getrennt“ bedeutet nicht zwingend öffentlicher Netzausfall.
+  „Netzverlust“ setzt die entsprechende VE.Bus-Alarmmeldung voraus.
+  Das ESS-Leistungslimit wird bei AC-Trennung NICHT freigegeben oder überschrieben.
+  Laut Victron gilt das ESS-Wechselrichterlimit bei Netzausfall ohnehin nicht;
+  das vorhandene Limit bleibt für die Netzrückkehr erhalten. BMS/DVCC, Verkabelung
+  und tatsächliche Ersatzstromfähigkeit der Anlage bleiben maßgeblich.
+- Persistentes Ereignisprotokoll für Schutzanforderungen, Freigaben, Simulation,
+  Fehler und AC-Statuswechsel: /data/conf/BatteryGuard/events.json (max. 200).
+  Der Zeitpunkt ist der Zeitpunkt der beobachteten Schutzanforderung, nicht
+  zwingend einer bestätigten SetValue-Operation. Erst v0.41 erzeugt Historie.
+- Das technische runit-Log bleibt /var/log/BatteryGuard/current.
+  GUI v0.21 zeigt die letzten 100 Zeilen der aktuellen Datei (keine Archive).
 
-## Paketupdate von v0.30
+## Update von v0.40
 
-Erst installieren, wenn beide Batterie-SOCs mit ausreichender Reserve über
-ihren Wiederfreigabegrenzen liegen, das öffentliche Netz vorhanden ist
-und KEIN offener Schutzstatus in /data/conf/BatteryGuard/state.json vorliegt.
-Den Debug-Modus vor dem kontrollierten Update einschalten.
-Kein automatisches Freigeben oder Löschen von state.json.
+Nicht bei niedrigem SOC, Netzausfall oder aktiver Schutzsperre aktualisieren.
+Erst wenn alle überwachten Batterien ausreichend geladen sind, Netz vorhanden,
+und /data/conf/BatteryGuard/state.json NICHT existiert, den Debug-Modus
+einschalten und kontrolliert aktualisieren. Nicht state.json löschen und
+nicht blind das ESS-Limit freigeben. Die dynamische Registry wird beibehalten;
+neue virtuelle Quellen erzeugen zusätzliche Einstellungen, standardmäßig aus.
 
-Legacy-Einstellungen werden exakt einmal migriert:
-- vorhandene Pylontech- und Daly-Einstellungswerte werden jeweils auf die
-  genau eine passende, erkannte physische Produktidentität übertragen.
-- alte D-Bus-Pfade bleiben für mögliche Rückkehr zu v0.30 erhalten, werden
-  vom neuen Guard danach aber nicht mehr benutzt.
-- Ein aktiver schema-1-Zustand bleibt lesbar; bei Migration werden beide
-  bisherigen Geräte als Wiederfreigabebedingung erhalten.
-- Wenn die alte Gerätezuordnung nicht eindeutig ist, wird keine falsche
-  Migration vorgenommen. Logs prüfen, nicht den Zustand löschen.
+Dateien in das bestehende Repo BatteryGuard kopieren.
+setup, services/BatteryGuard/run sowie services/BatteryGuard/log/run müssen
+im Git-Index ausführbar bleiben. GUI-Update separat (keine Patch-Ersetzung).
+Bei Rückkehr zu v0.40 vorher virtuelle Quellen deaktivieren, niemals bei
+laufendem Schutz downgraden. Der alte Code kennt die zusätzliche Freigabe nicht.
 
-Old BatteryGuardGui v0.11 hat feste Konfigurationspfade, deshalb vor dem
-Kernupdate ausschließlich BatteryGuardGui deinstallieren, oder zuerst auf
-BatteryGuardGui v0.20 aktualisieren und die Meldung 'Core-Update erforderlich'
-beachten. Den alten Schutzdienst nicht deinstallieren. Neue GUI v0.20 und
-Core v0.40 zusammen verwenden.
-
-## Repository
-
-Inhalt dieses Ordners in das vorhandene Repository Micha854/BatteryGuard
-übernehmen; setup und beide service/run Dateien ausführbar im Git-Index
-halten. Package Manager Download und Install von v0.40. Keine automatische
-Installation während Testphase.
-
-## Kontrollen
+## Prüfen
 
     svstat /service/BatteryGuard
-    tail -n 40 /var/log/BatteryGuard/current
-    cat /data/conf/BatteryGuard/batteries.json
     python3 /data/BatteryGuard/battery_guard.py --status
-    python3 /data/BatteryGuard/battery_guard.py --discover
-    dbus -y com.victronenergy.settings /Settings/BatteryGuard/DebugMode GetValue
-    dbus -y com.victronenergy.settings /Settings/CGwacs/MaxDischargePower GetValue
+    tail -n 40 /var/log/BatteryGuard/current
+    cat /data/conf/BatteryGuard/events.json
+    test ! -f /data/conf/BatteryGuard/state.json && echo "Kein offener Schutzstatus"
 
---status liest die volatile Statusdatei, keinen unabhängig überprüften
-Live-Snapshot. Den Zeitstempel und den Dienststatus beachten. --discover
-liest Geräte-Metadaten, schreibt keine Einstellungen. Der GUI-Statusdienst
-prüft Zeitstempel und Prozess, bevor Live-Daten angezeigt werden.
+Die flüchtige Statusdatei ist /run/BatteryGuard/status.json.
+Persistente Einstellungen bleiben im Victron localsettings, Identitäten in
+/data/conf/BatteryGuard/batteries.json und echte aktive Sperren in state.json.
+Der GUI-Status ist nur eine Anzeige, die auch ausfallen kann.
+Bei absichtlichem Debug-Test keine echte ESS-Schreibaktion erwarten.
+Bei produktivem Test mit ausreichend Reserve zunächst Simulation prüfen und
+anschließend den kontrollierten echten ESS-Schutztest bei Netzbetrieb wiederholen.
+Ersatzstrom-Verhalten am echten System nur im vorgesehenen, sicheren
+Testverfahren prüfen, nicht an spannungsführender Installation arbeiten.
 
-Pro Gerät: /Settings/BatteryGuard/Batteries/<Geräte-ID>/Enabled, /MinSoc,
- /ResumeSoc. Alle globalen Einstellungen bleiben wie bisher.
-
-Bei der ersten Migration überprüfen, dass genau die zwei bisherigen
-physischen Speicher aktiv sind und ihre individuellen Schwellen stimmen.
-Aggregator und virtuelle Better-Pylon-Batterie dürfen nicht überwacht sein.
-Grenzwerttest nur im Debug-Modus mit ausreichend geladenem Speicher.
-Vor produktiver Nutzung anschließend EIN kontrollierter aktiver Test bei
-verfügbarem Netz sowie Dienstneustart und sichere Wiederfreigabe.
-
-Dauerhafte Zustände:
-- /data/conf/BatteryGuard/batteries.json (Identitäten und Anzeigenamen)
-- /data/conf/BatteryGuard/state.json (nur während echter Schutzaktion)
-- Victron localsettings (Grenzwerte, Schalter)
-- /run/BatteryGuard/status.json (flüchtiger GUI-Status)
-
-Der bisherige Bewachungsmechanismus bleibt erhalten. Dynamische Erkennung
-und Migration wurden mit simulierten D-Bus-Objekten geprüft. 24 Python-
-Tests bestanden. Installation und D-Bus-Laufzeit auf dem echten Gerät
-stehen noch aus. Firmwareupdate erst nach separater Prüfung.
+36 lokale Python-Tests erfolgreich, einschließlich v0.40-Migration, virtueller
+Quellen, bestehender Schutzlogik, VE.Bus-Simulation und Ereignisjournal.
+Realer D-Bus-/QML-Test sowie Firmwareupdate für v0.41 stehen aus.

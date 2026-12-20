@@ -60,11 +60,70 @@ class TestRegistry(unittest.TestCase):
     def config(self,r):
         return Config.from_values(self.db.read_values(global_definitions(self.defs)+r.definitions()),r.records)
 
-    def test_virtual_excluded(self):
+    def test_virtual_disabled_by_default(self):
         r=self.init()
-        self.assertEqual(len(r.records),2)
+        self.assertEqual(len(r.records),4)
         self.assertEqual(len(r.rows(self.config(r),{})),4)
         self.assertFalse(any(p.enabled for p in self.config(r).policies.values()))
+    def test_virtual_requires_two_explicit_settings(self):
+        r=self.init(True)
+        k=candidate(self.db,V)["id"]
+        base="/Settings/BatteryGuard/Batteries/"+k
+        c=self.config(r)
+        self.assertTrue(c.policies[k].virtual)
+        self.assertFalse(c.policies[k].authorized)
+        c.validate()
+        self.db.settings[base+"/Enabled"]=1
+        with self.assertRaises(ValueError): self.config(r).validate()
+        self.db.settings[base+"/AllowVirtual"]=1
+        self.config(r).validate()
+        for other,p in self.config(r).policies.items():
+            if not p.virtual:
+                self.db.settings["/Settings/BatteryGuard/Batteries/"+other+"/Enabled"]=0
+        with self.assertRaises(ValueError): self.config(r).validate()
+
+    def test_upgrade_v040_preserves_physical_configuration(self):
+        r=self.init(True)
+        old={k:{field:value for field,value in rec.items() if field!="virtual"}
+             for k,rec in r.records.items() if not rec["virtual"]}
+        for k,rec in r.records.items():
+            if rec["virtual"]:
+                for field in ("Enabled","MinSoc","ResumeSoc","AllowVirtual"):
+                    self.db.settings.pop("/Settings/BatteryGuard/Batteries/"+k+"/"+field)
+        r.save(old)
+        p=candidate(self.db,P)["id"]
+        self.db.settings["/Settings/BatteryGuard/Batteries/"+p+"/MinSoc"]=23
+        r=Registry(self.path)
+        r.reconcile(self.db,discover(self.db))
+        self.assertEqual(self.config(r).policies[p],BatteryPolicy(True,23,25))
+        self.assertEqual(len(r.records),4)
+        self.assertFalse(self.config(r).policies[candidate(self.db,V)["id"]].enabled)
+
+    def test_required_virtual_revoked_during_hold(self):
+        from dataclasses import replace
+        r=self.init(True)
+        k=candidate(self.db,V)["id"]
+        base="/Settings/BatteryGuard/Batteries/"+k
+        self.db.settings[base+"/Enabled"]=1
+        self.db.settings[base+"/AllowVirtual"]=1
+        c=replace(self.config(r),debug=False,delay=0)
+        g=Guard(self.db,State(Path(self.temp.name)/"state.json"))
+        socs={key:80 for key in c.policies}
+        socs[k]=10
+        g.step(c,socs,0)
+        self.assertEqual(self.db.value,0)
+        self.db.settings[base+"/Enabled"]=0
+        self.db.settings[base+"/AllowVirtual"]=0
+        socs[k]=80
+        g.step(replace(self.config(r),debug=False,delay=0),socs,10)
+        self.assertEqual(self.db.value,0)
+
+    def test_ambiguous_virtual_never_bound(self):
+        r=self.init(True)
+        self.db.devices[V+"_copy"]=dict(self.db.devices[V])
+        r.reconcile(self.db,discover(self.db))
+        self.assertNotIn(candidate(self.db,V)["id"],r.bindings)
+
     def test_migration_preserves_thresholds_and_names(self):
         self.db.ensure_settings(legacy_definitions(self.defs))
         self.db.settings["/Settings/BatteryGuard/Pylontech/MinSoc"]=22
@@ -90,13 +149,13 @@ class TestRegistry(unittest.TestCase):
         r.reconcile(self.db,discover(self.db))
         self.assertNotIn(k,r.bindings)
         self.assertTrue(self.config(r).policies[k].enabled)
-        self.assertEqual(len(Registry(self.path).records),2)
+        self.assertEqual(len(Registry(self.path).records),4)
     def test_instance_change_does_not_transfer_policy(self):
         r=self.init(True)
         self.db.devices[D]["/DeviceInstance"]=3
         r.reconcile(self.db,discover(self.db))
         cfg=self.config(r)
-        self.assertEqual(len(cfg.policies),3)
+        self.assertEqual(len(cfg.policies),5)
         new=candidate(self.db,D)["id"]
         self.assertFalse(cfg.policies[new].enabled)
     def test_duplicate_identity_is_not_bound(self):
@@ -118,7 +177,7 @@ class TestRegistry(unittest.TestCase):
     def test_many_batteries_required_only_if_selected(self):
         r=self.init(True)
         c=self.config(r)
-        keys=list(c.policies)
+        keys=[k for k,p in c.policies.items() if p.enabled]
         c.policies["third"]=BatteryPolicy(False,20,25)
         from dataclasses import replace
         c=replace(c,delay=0,debug=False)
@@ -140,7 +199,7 @@ class TestRegistry(unittest.TestCase):
         state.save({"schema":1,"guard_active":True,"previous_discharge_limit":-1.0,"reason":"old"})
         self.db.value=0.0
         g=Guard(self.db,state)
-        keys=list(c.policies)
+        keys=[k for k,p in c.policies.items() if p.enabled]
         g.step(c,{keys[0]:None,keys[1]:80},0)
         self.assertEqual(self.db.value,0)
         self.assertEqual(set(g.active["required_ids"]),set(keys))

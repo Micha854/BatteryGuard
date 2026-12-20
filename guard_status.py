@@ -9,7 +9,7 @@ import time
 STATUS_PATH = Path("/run/BatteryGuard/status.json")
 LOG = logging.getLogger("BatteryGuard")
 
-def publish_status(guard, cfg, socs, version, path=STATUS_PATH, rows=None):
+def publish_status(guard, cfg, socs, version, path=STATUS_PATH, rows=None, grid="unknown", last_protection=""):
     """Report only; failure never interrupts the ESS protection loop."""
     try:
         path = Path(path)
@@ -25,6 +25,9 @@ def publish_status(guard, cfg, socs, version, path=STATUS_PATH, rows=None):
             "simulated": bool(guard.simulated),
             "socs": socs,
             "batteries": rows or [],
+            "grid": grid,
+            "last_protection": last_protection,
+            "reason": guard.active.get("reason","") if guard.active else "",
         }
         temp = None
         try:

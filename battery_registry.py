@@ -36,17 +36,21 @@ def integer(value):
     except (TypeError, ValueError, OverflowError):
         return None
 
+def is_virtual(meta):
+    pid = integer(meta.get("product_id"))
+    driver = os.path.basename(string(meta.get("driver"))).lower()
+    product = string(meta.get("product_name")).lower()
+    connection = string(meta.get("connection")).lower()
+    return (pid == 0 or connection == "dbus" or "aggregator" in driver
+            or "aggregator" in product or "virtual" in product)
+
 def identity(meta):
     pid, inst = integer(meta.get("product_id")), integer(meta.get("instance"))
     driver = os.path.basename(string(meta.get("driver")))
     serial = string(meta.get("unique")) or string(meta.get("serial"))
-    # ProductId 0, explicit virtual products and D-Bus-only wrappers are not
-    # automatically eligible. They remain visible as discovery candidates.
-    product = string(meta.get("product_name")).lower()
-    connection = string(meta.get("connection")).lower()
-    if (pid is None or pid == 0 or inst is None or not driver
-            or connection == "dbus" or "aggregator" in driver.lower()
-            or "aggregator" in product or "virtual" in product):
+    # Virtual sources may be registered, but require separate authorization.
+    # Preserve the identical key calculation used for physical v0.40 devices.
+    if pid is None or inst is None or not driver:
         return None
     # Serial strings can be duplicated (e.g. manufacture date).
     # Instance is also part of the key. If Venus reassigns it, do not
@@ -73,6 +77,7 @@ def candidate(db, service):
         "service": service,
         "owner": owner,
         "eligible": ident is not None,
+        "virtual": is_virtual(meta),
     }
 
 def discover(db):
@@ -96,13 +101,16 @@ def groups(candidates):
             result.setdefault(device["id"],[]).append(device)
     return result
 
-def definitions_for(key, defaults=(0,20,25)):
+def definitions_for(key, defaults=(0,20,25), virtual=False):
     if not key.startswith("b") or len(key) != 25 or any(c not in "0123456789abcdef" for c in key[1:]):
         raise ValueError("Invalid registry key")
     base = PREFIX + "/Batteries/" + key
-    return [{"path":base+"/Enabled","default":defaults[0],"min":0,"max":1},
+    defs = [{"path":base+"/Enabled","default":defaults[0],"min":0,"max":1},
             {"path":base+"/MinSoc","default":defaults[1],"min":0,"max":95},
             {"path":base+"/ResumeSoc","default":defaults[2],"min":1,"max":100}]
+    if virtual:
+        defs.append({"path":base+"/AllowVirtual","default":0,"min":0,"max":1})
+    return defs
 
 def global_definitions(defs):
     return [d for d in defs if d["path"].count("/") == 3]
@@ -169,7 +177,7 @@ class Registry:
                 # Legacy service name/USB port is deliberately not used.
                 options = [v[0] for v in found.values() if len(v)==1
                            and v[0]["identity"]["product_id"]==product_id
-                           and v[0]["product"]==product_name]
+                           and v[0]["product"]==product_name and not v[0]["virtual"]]
                 if len(options)!=1:
                     raise RuntimeError(f"Cannot uniquely migrate legacy {alias}; keep old protection or inspect devices")
                 device=options[0]
@@ -191,7 +199,7 @@ class Registry:
     @staticmethod
     def record(device,legacy=None):
         out = {"identity":device["identity"],"name":device["name"],
-               "product":device["product"]}
+               "product":device["product"],"virtual":device["virtual"]}
         if legacy:
             out["legacy"]=legacy
         return out
@@ -211,11 +219,16 @@ class Registry:
                 if len(records)>=MAX_DEVICES:
                     raise RuntimeError("Battery registry capacity exceeded")
                 records[key]=self.record(device)
-                fresh_defs.extend(definitions_for(key))
+                fresh_defs.extend(definitions_for(key,virtual=device["virtual"]))
                 LOG.info("Discovered battery (not automatically enabled): %s (%s)",device["name"],key)
             else:
                 records[key]["name"]=device["name"]
                 records[key]["product"]=device["product"]
+                # Classification is sticky; a wrapper cannot lose its extra
+                # authorization requirement by changing a name/connection.
+                if device["virtual"] and not records[key].get("virtual",False):
+                    records[key]["virtual"]=True
+                    fresh_defs.append(definitions_for(key,virtual=True)[-1])
         if fresh_defs:
             db.ensure_settings(fresh_defs)
         if records != self.records:
@@ -226,7 +239,7 @@ class Registry:
         return self.bindings
 
     def definitions(self):
-        return [d for key in self.records for d in definitions_for(key)]
+        return [d for key in self.records for d in definitions_for(key,virtual=self.records[key].get("virtual",False))]
 
     def rows(self,cfg,socs):
         """Include persistent offline records and untrusted/virtual candidates."""
@@ -238,6 +251,8 @@ class Registry:
             rows.append({"id":key,"name":record["name"],"product":record["product"],
                          "service":device["service"] if device else "",
                          "eligible":True,"enabled":bool(p.enabled) if p else None,
+                         "virtual":record.get("virtual",False),
+                         "authorized":bool(p.authorized) if p else None,
                          "soc":socs.get(key),
                          "state":"available" if device and socs.get(key) is not None else
                                  ("ambiguous" if len(found.get(key,[]))>1 else "missing"),
@@ -246,5 +261,6 @@ class Registry:
             if not device["eligible"] or len(found.get(device["id"],[]))>1 and device["id"] not in self.records:
                 rows.append({"id":"candidate"+str(i),"name":device["name"],"product":device["product"],
                              "service":device["service"],"eligible":False,"enabled":False,
+                             "virtual":device["virtual"],"authorized":False,
                              "soc":None,"state":"ambiguous" if device["eligible"] else "excluded"})
         return rows
