@@ -11,7 +11,8 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from battery_registry import Registry, discover, global_definitions
 
 try:
     from guard_status import publish_status
@@ -30,11 +31,6 @@ SETTINGS = "com.victronenergy.settings"
 PREFIX = "/Settings/BatteryGuard"
 LIMIT_PATH = "/Settings/CGwacs/MaxDischargePower"
 SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
-SERVICES = {
-    "Pylontech": "com.victronenergy.battery.socketcan_can8",
-    "Daly": "com.victronenergy.battery.ttyUSB0",
-}
-AGGREGATOR = "com.victronenergy.battery.aggregator"
 LOG = logging.getLogger("BatteryGuard")
 
 def number(value):
@@ -68,20 +64,26 @@ class Config:
     delay: int
     comm_protect: bool
     warning: int
+    labels: dict = field(default_factory=dict)
+    legacy_ids: tuple = ()
 
     @classmethod
-    def from_values(cls, vals):
+    def from_values(cls, vals, records=None):
         def read(name):
             return vals[PREFIX + "/" + name]
+        records = records or {}
         policies = {}
-        for name in SERVICES:
-            policies[name] = BatteryPolicy(bool(read(name + "/Enabled")),
-                                            read(name + "/MinSoc"),
-                                            read(name + "/ResumeSoc"))
+        for key in sorted(records):
+            path = "Batteries/" + key
+            policies[key] = BatteryPolicy(bool(read(path + "/Enabled")),
+                                         read(path + "/MinSoc"),
+                                         read(path + "/ResumeSoc"))
         return cls(bool(read("Enabled")), bool(read("DebugMode")), policies,
                    read("CheckInterval"), read("ResumeDelay"),
                    bool(read("ProtectOnCommunicationError")),
-                   read("SocDifferenceWarning"))
+                   read("SocDifferenceWarning"),
+                   {k:r["name"] for k,r in records.items()},
+                   tuple(k for k,r in records.items() if r.get("legacy")))
 
     def validate(self):
         for name, p in self.policies.items():
@@ -121,47 +123,61 @@ class Dbus:
             raise RuntimeError(f"ESS readback mismatch: wanted {value}, got {actual}")
         LOG.info("ESS limit confirmed: %g W", actual)
 
+    def names(self):
+        return list(self.bus.list_names())
+
+    def owner(self,service):
+        return str(self.bus.get_name_owner(service))
+
+    def setting_exists(self,path):
+        try:
+            self.get(SETTINGS,path)
+            return True
+        except self.dbus.DBusException as exc:
+            if exc.get_dbus_name() in ("org.freedesktop.DBus.Error.UnknownObject",
+                                       "org.freedesktop.DBus.Error.UnknownMethod"):
+                return False
+            raise
+
     def ensure_settings(self, definitions):
-        # Create only missing entries; never overwrite chosen values.
-        # AddSettings also becomes available only after localsettings is ready.
         self.limit()
-        missing = []
-        for d in definitions:
-            try:
-                self.get(SETTINGS, d["path"])
-            except self.dbus.DBusException as exc:
-                if exc.get_dbus_name() not in (
-                    "org.freedesktop.DBus.Error.UnknownObject",
-                    "org.freedesktop.DBus.Error.UnknownMethod"):
-                    raise
-                missing.append(d)
+        missing=[d for d in definitions if not self.setting_exists(d["path"])]
         if missing:
             subprocess.run(
                 ["dbus", "-y", SETTINGS, "/", "AddSettings",
                  "%" + json.dumps(missing, separators=(",", ":"))],
                 check=True, timeout=15, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True)
-            LOG.info("Created %d BatteryGuard settings", len(missing))
-        # Verify even when the CLI reports success.
-        self.config(definitions)
+            LOG.info("Created %d BatteryGuard settings",len(missing))
+        self.read_values(definitions)
 
-    def config(self, definitions):
-        vals = {}
-        # Read all numeric settings and reject invalid type/range.
+    def metadata(self, service, path):
+        try:
+            return self.get(service,path)
+        except self.dbus.DBusException as exc:
+            if exc.get_dbus_name() in ("org.freedesktop.DBus.Error.UnknownObject",
+                                       "org.freedesktop.DBus.Error.UnknownMethod"):
+                return None
+            raise
+
+    def read_values(self, definitions):
+        vals={}
         for d in definitions:
-            n = self.num(SETTINGS, d["path"])
-            if n != int(n) or not d["min"] <= n <= d["max"]:
+            n=self.num(SETTINGS,d["path"])
+            if n!=int(n) or not d["min"]<=n<=d["max"]:
                 raise ValueError(f"Invalid setting {d['path']}: {n}")
-            vals[d["path"]] = int(n)
-        return Config.from_values(vals)
+            vals[d["path"]]=int(n)
+        return vals
 
-    def soc(self, name):
-        service = SERVICES[name]
-        if self.num(service, "/Connected") != 1:
-            raise RuntimeError(f"{name} disconnected")
-        soc = self.num(service, "/Soc")
-        if not 0 <= soc <= 100:
-            raise ValueError(f"{name} invalid SOC: {soc}")
+    def soc(self, device):
+        service=device["service"]
+        if self.owner(service)!=device["owner"]:
+            raise RuntimeError(f"{service} changed owner")
+        if self.num(service,"/Connected")!=1:
+            raise RuntimeError(f"{service} disconnected")
+        soc=self.num(service,"/Soc")
+        if not 0<=soc<=100 or self.owner(service)!=device["owner"]:
+            raise ValueError(f"{service} invalid SOC or changed owner")
         return soc
 
     def optional(self, service, path):
@@ -182,6 +198,9 @@ class State:
         if obj.get("schema") != 1 or obj.get("guard_active") is not True:
             raise ValueError("Unknown or damaged BatteryGuard state")
         obj["previous_discharge_limit"] = valid_limit(obj["previous_discharge_limit"])
+        if "required_ids" in obj and (not isinstance(obj["required_ids"],list)
+                or not all(isinstance(k,str) for k in obj["required_ids"])):
+            raise ValueError("Invalid required battery identities")
         if not isinstance(obj.get("reason"), str):
             raise ValueError("Missing state reason")
         return obj
@@ -221,11 +240,12 @@ class Guard:
         if self.active:
             LOG.warning("Recovered active protection: %s", self.active)
 
-    def start_hold(self, reason):
+    def start_hold(self, reason, required_ids=()):
         if self.active is None:
             old = self.db.limit()
             record = {"schema": 1, "guard_active": True,
-                      "previous_discharge_limit": old, "reason": reason}
+                      "previous_discharge_limit": old, "reason": reason,
+                      "required_ids": sorted(set(required_ids))}
             self.state.save(record)
             self.active = record
             LOG.warning("PROTECTION: %s; saved ESS limit %g W", reason, old)
@@ -259,12 +279,12 @@ class Guard:
             self.enforce_hold()
             self.status += " | HOLD ACTIVE"
         elif cfg is not None and cfg.enabled and not cfg.debug and cfg.comm_protect:
-            self.start_hold(reason)
+            self.start_hold(reason, (k for k,p in cfg.policies.items() if p.enabled))
             self.status += " | HOLD ACTIVE"
 
     def step(self, cfg, socs, now):
         # Do not release an outstanding hold by toggling Enabled/Debug or
-        # deselecting a battery. While active, evaluate BOTH battery limits.
+        # deselecting a battery. While active, retain all required identities.
         # A change in the settings restarts the release timer.
         sig = (cfg.enabled, cfg.debug, cfg.delay,
                tuple(cfg.policies.items()), cfg.comm_protect)
@@ -275,16 +295,31 @@ class Guard:
         try:
             cfg.validate()
         except ValueError as exc:
-            self.fault(str(exc), None)
+            self.fault(str(exc), cfg)
             return
-        names = [name for name, p in cfg.policies.items() if p.enabled or self.active]
+        enabled = {k for k,p in cfg.policies.items() if p.enabled}
+        names = sorted(enabled)
+        if self.active:
+            # An old v0.30 hold required both legacy batteries, even if a
+            # battery was disabled. Preserve that requirement on migration.
+            required = set(self.active.get("required_ids", cfg.legacy_ids or tuple(enabled)))
+            required.update(enabled)
+            if set(self.active.get("required_ids", [])) != required or "required_ids" not in self.active:
+                record = dict(self.active, required_ids=sorted(required))
+                self.state.save(record)
+                self.active = record
+                self.safe_since = None
+            if not required or not required.issubset(cfg.policies):
+                self.fault("required battery configuration missing",None)
+                return
+            names = sorted(required)
         missing = [name for name in names if socs.get(name) is None]
         low = [name for name in names if socs.get(name) is not None
                and socs[name] <= cfg.policies[name].minimum]
-        reasons = [f"{name} SOC {socs[name]:g}% <= {cfg.policies[name].minimum}%"
+        reasons = [f"{cfg.labels.get(name,name)} SOC {socs[name]:g}% <= {cfg.policies[name].minimum}%"
                    for name in low]
         if missing and cfg.comm_protect:
-            reasons.append("Missing SOC: " + ", ".join(missing))
+            reasons.append("Missing SOC: " + ", ".join(cfg.labels.get(k,k) for k in missing))
         reason = "; ".join(reasons)
         recovered = not missing and all(socs[n] >= cfg.policies[n].resume for n in names)
         if self.active:
@@ -314,7 +349,7 @@ class Guard:
                 self.simulated = True
                 self.status = "SIMULATION: would limit ESS to 0 W: " + reason
             else:
-                self.start_hold(reason)
+                self.start_hold(reason, names)
                 self.status = "PROTECTION ACTIVE: " + reason
         elif cfg.debug and self.simulated:
             if not recovered:
@@ -334,91 +369,113 @@ class Guard:
         else:
             self.status = "DEBUG: NORMAL" if cfg.debug else "NORMAL"
 
-def collect(db):
-    result = {}
-    for name in SERVICES:
+def collect(db,registry):
+    result={k:None for k in registry.records}
+    for key,device in registry.bindings.items():
         try:
-            result[name] = db.soc(name)
+            result[key]=db.soc(device)
         except Exception as exc:
-            LOG.debug("%s SOC unavailable: %s", name, exc)
-            result[name] = None
+            LOG.debug("%s SOC unavailable: %s", device["name"],exc)
     return result
 
-def status_report(db, cfg, socs, status):
-    vals = [f"{n}={v:g}%" if v is not None else f"{n}=N/A" for n, v in socs.items()]
-    LOG.info("%s | %s", status, " | ".join(vals))
-    a, b = socs.values()
-    if a is not None and b is not None and abs(a-b) >= cfg.warning:
-        LOG.warning("SOC difference: %.1f percentage points", abs(a-b))
-    for name, service in SERVICES.items():
-        fields = {}
-        for label, path in (("V","/Dc/0/Voltage"),("A","/Dc/0/Current"),
-                            ("MinCell","/System/MinCellVoltage"),
-                            ("MaxCell","/System/MaxCellVoltage")):
-            value = db.optional(service, path)
-            fields[label] = "N/A" if value is None else f"{value:.3f}"
-        LOG.info("%s telemetry: %s", name, fields)
-    LOG.info("Aggregator SOC=%s | ESS min SOC=%s | ESS limit W=%s",
-             db.optional(AGGREGATOR, "/Soc"), db.optional(SETTINGS, SOC_PATH),
-             db.optional(SETTINGS, LIMIT_PATH))
+def status_report(db,cfg,socs,status,registry):
+    vals=[f"{cfg.labels.get(k,k)}={v:g}%" if v is not None else
+          f"{cfg.labels.get(k,k)}=N/A" for k,v in socs.items()]
+    LOG.info("%s | %s",status," | ".join(vals))
+    valid=[v for k,v in socs.items() if v is not None and cfg.policies[k].enabled]
+    if len(valid)>=2 and max(valid)-min(valid)>=cfg.warning:
+        LOG.warning("SOC difference: %.1f percentage points",max(valid)-min(valid))
+    for key,device in registry.bindings.items():
+        if not cfg.policies[key].enabled:
+            continue
+        service=device["service"]
+        fields={}
+        for label,path in (("V","/Dc/0/Voltage"),("A","/Dc/0/Current"),
+                           ("MinCell","/System/MinCellVoltage"),
+                           ("MaxCell","/System/MaxCellVoltage")):
+            v=db.optional(service,path)
+            fields[label]="N/A" if v is None else f"{v:.3f}"
+        LOG.info("%s telemetry: %s",device["name"],fields)
+    LOG.info("ESS min SOC=%s | ESS limit W=%s",
+             db.optional(SETTINGS,SOC_PATH),db.optional(SETTINGS,LIMIT_PATH))
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--status", action="store_true", help="read-only status snapshot")
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    db = Dbus()
-    defs = read_definitions()
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--status",action="store_true",help="read-only status snapshot")
+    parser.add_argument("--discover",action="store_true",help="read-only discovery")
+    args=parser.parse_args()
+    logging.basicConfig(level=logging.INFO,format="%(levelname)s %(message)s")
     if args.status:
-        cfg = db.config(defs)
-        status_report(db, cfg, collect(db), "READ ONLY")
-        LOG.info("Persistent state: %s", State(DATA / "state.json").load())
+        print(Path("/run/BatteryGuard/status.json").read_text())
+        LOG.info("Persistent state: %s",State(DATA/"state.json").load())
         return
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(DATA / "guard.lock", "a") as lock:
+    db=Dbus()
+    if args.discover:
+        print(json.dumps(discover(db),indent=2,default=str))
+        return
+    defs=read_definitions()
+    globals_=global_definitions(defs)
+    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with open(DATA/"guard.lock","a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another BatteryGuard instance is running")
-        LOG.info("BatteryGuard %s starting", VERSION)
-        # A damaged state must not be interpreted as a fresh installation.
-        # Exit and retain the existing ESS setting; operator must inspect.
-        guard = Guard(db, State(DATA / "state.json"))
-        initialized = False
-        cfg = None
-        last_status = None
-        last_report = float("-inf")
+        LOG.info("BatteryGuard %s starting",VERSION)
+        guard=Guard(db,State(DATA/"state.json"))
+        registry=None
+        initialized=False
+        cfg=None
+        last_status=None
+        last_report=float("-inf")
         while True:
             try:
                 if guard.active:
-                    guard.enforce_hold()  # reassert prior lock before config recovery
+                    guard.enforce_hold()
                 if not initialized:
-                    db.ensure_settings(defs)
-                    initialized = True
-                cfg = db.config(defs)
-                socs = collect(db)
-                guard.step(cfg, socs, time.monotonic())
-                publish_status(guard, cfg, socs, VERSION)
-                now = time.monotonic()
-                # Telemetry only every 60 s; decisions made on every loop.
-                if now - last_report >= 60:
-                    status_report(db, cfg, socs, guard.status)
-                    last_report = now
-                elif guard.status != last_status:
-                    # Avoid excessive recovery progress logging.
-                    if not (last_status and "recovery " in last_status and "recovery " in guard.status):
-                        LOG.info("%s | %s", guard.status, socs)
-                last_status = guard.status
-            except Exception as exc:
-                LOG.error("Loop failure: %s", exc)
-                initialized = False
+                    db.ensure_settings(globals_)
+                    initialized=True
+                globalvals=db.read_values(globals_)
+                # Validate known global state even on a failed cold-start
+                # migration. In active mode a configured communication
+                # protection must not silently become normal operation.
+                new_global=Config.from_values(globalvals)
+                if cfg is None:
+                    cfg=new_global
+                else:
+                    cfg=replace(new_global,policies=cfg.policies,labels=cfg.labels,
+                                legacy_ids=cfg.legacy_ids)
+                if registry is None:
+                    registry=Registry(DATA/"batteries.json")
+                candidates=discover(db)
+                registry.initialize(db,defs,candidates)
+                registry.reconcile(db,candidates)
+                allvals=dict(globalvals)
+                allvals.update(db.read_values(registry.definitions()))
+                cfg=Config.from_values(allvals,registry.records)
+                socs=collect(db,registry)
+                guard.step(cfg,socs,time.monotonic())
                 try:
-                    guard.fault("configuration or D-Bus error", cfg)
+                    publish_status(guard,cfg,socs,VERSION,rows=registry.rows(cfg,socs))
+                except Exception:
+                    LOG.exception("Optional GUI snapshot failed")
+                now=time.monotonic()
+                if now-last_report>=60:
+                    status_report(db,cfg,socs,guard.status,registry)
+                    last_report=now
+                elif guard.status!=last_status and not (last_status and "recovery " in last_status and "recovery " in guard.status):
+                    LOG.info("%s",guard.status)
+                last_status=guard.status
+            except Exception as exc:
+                LOG.error("Loop failure: %s",exc)
+                initialized=False
+                try:
+                    guard.fault("configuration or D-Bus error",cfg)
                 except Exception as hold_exc:
-                    LOG.error("Could not confirm protection: %s", hold_exc)
-                    guard.status = "ERROR: protection could not be confirmed"
-                publish_status(guard, cfg, {}, VERSION)
+                    LOG.error("Could not confirm protection: %s",hold_exc)
+                    guard.status="ERROR: protection could not be confirmed"
+                publish_status(guard,cfg,{},VERSION,rows=[])
             time.sleep(cfg.interval if cfg else 5)
 
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
