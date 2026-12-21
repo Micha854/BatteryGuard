@@ -15,6 +15,7 @@ if [ "$scriptAction" = INSTALL ]; then
 fi
 
 if [ "$scriptAction" = UNINSTALL ]; then
+    logMessage "If configured, remove the BatteryGuard Protect VRM alarm rule separately before uninstall"
     # Deliberately do not release an active limit through uninstall.
     # State and settings are kept outside the package directory.
     if [ -f /data/conf/BatteryGuard/state.json ]; then

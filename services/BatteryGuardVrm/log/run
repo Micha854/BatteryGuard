@@ -1,0 +1,3 @@
+#!/bin/sh
+mkdir -p /var/log/BatteryGuardVrm || exit 1
+exec multilog t s250000 n3 /var/log/BatteryGuardVrm

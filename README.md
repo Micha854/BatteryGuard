@@ -1,9 +1,19 @@
-# BatteryGuard v0.42 (Venus OS)
+# BatteryGuard v0.43 (Venus OS)
 
 Zusätzlicher softwarebasierter ESS-SOC-Schutz, unabhängig von BatteryGuardGui.
 Ersetzt kein BMS und keinen Hardware-Schutz. 0 W begrenzt die ESS-Entladung
 bei Netzbetrieb, nicht direkte Ausgleichsströme zwischen parallelen Akkus,
 alle DC-Verbraucher oder Ersatzstrom im Inselbetrieb.
+
+## Neu in v0.43
+Optionaler, unabhängiger VRM-Statusdienst für einen virtuellen digitalen
+Eingang „BatteryGuard Protect“ (Instanz 230). Standardmäßig deaktiviert.
+Über eine einmalige VRM-Alarmregel auf HIGH wird eine echte aktive
+BatteryGuard-Sperre im Portal sichtbar; Wiederfreigabe = LOW.
+Siehe VRM.txt für den sicheren Test und die Einrichtung. Die eigentliche
+Schutzlogik wurde nicht geändert. Die neue Funktion benötigt keine
+API-Token und keine neuere Firmware. VRM-Anzeige und Zustellung müssen
+auf dem Zielsystem verifiziert werden.
 
 ## Neu in v0.42
 
@@ -56,7 +66,7 @@ alle DC-Verbraucher oder Ersatzstrom im Inselbetrieb.
 - Das technische runit-Log bleibt /var/log/BatteryGuard/current.
   GUI v0.21 zeigt die letzten 100 Zeilen der aktuellen Datei (keine Archive).
 
-## Update von v0.41
+## Update von v0.42
 
 Nicht bei niedrigem SOC, Netzausfall oder aktiver Schutzsperre aktualisieren.
 Erst wenn alle überwachten Batterien ausreichend geladen sind, Netz vorhanden,
@@ -89,7 +99,7 @@ anschließend den kontrollierten echten ESS-Schutztest bei Netzbetrieb wiederhol
 Ersatzstrom-Verhalten am echten System nur im vorgesehenen, sicheren
 Testverfahren prüfen, nicht an spannungsführender Installation arbeiten.
 
-46 lokale Python-Tests erfolgreich, einschließlich manueller Freigabe,
+67 lokale Python-Tests erfolgreich, einschließlich VRM-Status und manueller Freigabe,
 Startschutz gegen alte Anfragen, v0.40-Migration, virtueller Quellen,
 VE.Bus-Simulation und Ereignisjournal. Reale D-Bus-/QML-Tests sowie
-Firmwareupdate für v0.42 stehen aus.
+Firmwareupdate für v0.43 stehen aus.

@@ -1,0 +1,87 @@
+BatteryGuard v0.43: optional virtual VRM status
+================================================
+
+Venus OS 3.67 on the Raspberry Pi has no /EventLogging/Inject.
+Its verified vrmlogger/datalist.py supports digitalinput /State (dis,
+onIntervalAlways), /CustomName (dicn), /ProductId, /Type and /Alarm.
+
+A SEPARATE runit service BatteryGuardVrm publishes an explicit virtual generic
+digital input only when /Settings/BatteryGuard/Vrm/Enabled is set to 1:
+    com.victronenergy.digitalinput.batteryguard
+    DeviceInstance 230 (fixed; collisions refused)
+    ProductName & CustomName: BatteryGuard Protect
+    Type 10 (generic input)
+    State 0 = no actual BatteryGuard hold
+    State 1 = fresh, real BatteryGuard hold + owned state file + ESS 0 W readback
+    invalid D-Bus value = missing or inconsistent status
+    Alarm 0 always; no GPIO, no local alarm, no relay, no battery device.
+
+Safety / limitations
+--------------------
+The bridge cannot change ESS, BMS, DVCC, charging or other devices.
+All paths on its virtual input are read-only. It reads a core heartbeat,
+persistent hold file and the ESS power setting. It does not interpret #7 as
+proof of BatteryGuard and doesn't announce a Debug simulation as real.
+An old real hold persists even if Debug is turned on, and is correctly reported.
+The main script, state transitions and DBus settings definitions are unchanged.
+The sidecar creates only its own optional setting (default disabled).
+A broken sidecar or VRM connection does not block the core protection service.
+The VRM alarm is informational; NOT an independently reliable safety alarm.
+On unavailable core status, report unknown, not a false clear. VRM may retain
+its last value until the next valid measurement; no instantaneous clearance.
+The normal ESS limit is ignored during island operation, regardless of this
+status: the signal denotes BatteryGuard's configured hold, not a hardware
+disconnect or measured DC discharge.
+
+VRM rule (configure manually once after the device appears)
+------------------------------------------------------------
+1. Enable the VRM status in BatteryGuard GUI (v0.23) or use the opt-in below.
+2. Wait for the next VRM log upload; check Device list and Alarm rules.
+3. Settings > Alarm rules > Add new alarm rule.
+4. Choose BatteryGuard Protect [230] (virtual digital input).
+5. Choose Digital input state, not Digital input alarm.
+6. Arm only HIGH (1); LOW (0) must be normal. Username/VRM version can affect
+   UI labels. For numeric thresholds use high 0.5 and clear below 0.5.
+7. Choose notification delay (at least 60 seconds) and save. Check the
+   desired VRM notification recipients/settings. Do not change global
+   alarm settings just for BatteryGuard.
+8. Verify activation and recovery at a safe testing time. Because the
+   logger uses onIntervalAlways, the VRM logging interval PLUS rule delay
+   can affect delivery. Short holds can be missed. Portal text/icons are
+   rendered by Victron, not our script. No custom banner text guaranteed.
+
+Existing VRM rules/alarms are not modified by the script. Before turning the
+bridge off or uninstalling it, remove/disable its own VRM alarm rule to avoid
+a historical active alarm remaining due to no new samples. Do not remove
+other alarm rules.
+
+Optional foreground probe BEFORE installing
+--------------------------------------------
+Copy just batteryguard_vrm.py to /tmp on the GX (e.g. SCP).
+Run with BatteryGuard v0.42 installed:
+    python3 -u /tmp/batteryguard_vrm.py --probe
+It publishes the real, read-only virtual state without creating any setting
+or changing the core. Ctrl-C stops only this probe. Wait for VRM to list the
+virtual input; historical VRM device records may remain after the probe.
+Do not start a probe while the installed bridge is enabled. No fake alarms
+or simulated high values are sent by the probe.
+
+SSH status after installation:
+    svstat /service/BatteryGuardVrm
+    tail -n 25 /var/log/BatteryGuardVrm/current
+    dbus -y com.victronenergy.settings /Settings/BatteryGuard/Vrm/Enabled GetValue
+    dbus -y com.victronenergy.digitalinput.batteryguard /State GetValue
+    dbus -y com.victronenergy.digitalinput.batteryguard /Alarm GetValue
+    cat /run/BatteryGuard/vrm.json
+
+Opt-in via SSH if GUI not updated (only writes the OPTIONAL bridge flag):
+    dbus -y com.victronenergy.settings /Settings/BatteryGuard/Vrm/Enabled SetValue 1
+
+No VRM API token, external web server, Node-RED or Internet-facing port
+needed. The existing VRM logger uploads the new virtual device status.
+The newer official Inject Event integration is not included because v3.67
+does not implement it, and event messages do not provide persistent live
+alarm state.
+
+The logger data list was verified on the target firmware. The actual VRM
+cloud rendering, device recognition and GUI must still be verified live.
